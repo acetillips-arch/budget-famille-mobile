@@ -187,6 +187,11 @@ table.t{width:100%;border-collapse:collapse}
 .card.clk{cursor:pointer}.card.clk:hover{border-color:var(--line2)}
 .split{display:flex;height:12px;border-radius:6px;overflow:hidden;gap:2px;background:var(--card)}
 .split div{height:100%}
+.pchips{display:flex;flex-wrap:wrap;gap:10px}
+.pchip{background:var(--card2);border-radius:14px;padding:10px 14px;min-width:120px;border-left:3px solid var(--pos)}
+.pchip.down{border-left-color:var(--neg)}.pchip .k{font-size:12.5px;color:var(--muted)}.pchip .v{font-size:18px;font-weight:700;margin-top:2px}
+.pchip.up .v{color:var(--pos)}.pchip.down .v{color:var(--neg)}.pchip .c{font-size:11.5px;color:var(--faint);margin-top:2px}
+.pchip.big{padding:14px 16px}.pchip.big .v{font-size:24px}
 @media (max-width:1100px){.g4{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:820px){
   .app{grid-template-columns:1fr}
@@ -218,7 +223,7 @@ table.t{width:100%;border-collapse:collapse}
      - Données     : un seul objet JSON (voir newData()), chiffré dans le fichier
      - Interface   : vues rendues en HTML, routage par #hash
    ===================================================================== */
-const APP_VERSION = "7.8.0";
+const APP_VERSION = "7.9.0";
 const DATA_FILENAME = "budget-foyer-donnees.json";
 const PBKDF2_ITER = 600000;
 
@@ -599,7 +604,7 @@ function route(){
 }
 function render(){
   if (!S.data || S.route === "lock") return;
-  const v = {dashboard:viewDashboard, accounts:viewAccounts, account:viewAccount, categories:viewCategories, salaries:viewSalaries, settings:viewSettings, forecast:viewForecast, budgets:viewBudgets, import:viewImport, savings:viewSavings, placements:viewPlacements, portfolio:viewPortfolio, patrimoine:viewPatrimoine, loan:viewLoan, analyse:viewAnalyse, optim:viewOptim, annexes:viewAnnexes, annexe:viewAnnexe, voyages:viewVoyages, voyage:viewVoyage, tirelire:viewTirelire, menu:viewMenu}[S.route] || viewDashboard;
+  const v = {dashboard:viewDashboard, accounts:viewAccounts, account:viewAccount, categories:viewCategories, salaries:viewSalaries, settings:viewSettings, forecast:viewForecast, budgets:viewBudgets, import:viewImport, savings:viewSavings, placements:() => viewPlacements() + perfTable(), portfolio:viewPortfolio, patrimoine:viewPatrimoine, loan:viewLoan, analyse:viewAnalyse, optim:viewOptim, annexes:viewAnnexes, annexe:viewAnnexe, voyages:viewVoyages, voyage:viewVoyage, tirelire:viewTirelire, menu:viewMenu}[S.route] || viewDashboard;
   $("#main").innerHTML = (S.readOnly ? `<div class="robar"><span>👁 Consultation seule${S.fileModified ? " · données du " + esc(new Date(S.fileModified).toLocaleString("fr-FR", {day:"2-digit", month:"2-digit", hour:"2-digit", minute:"2-digit"})) : ""}</span><button class="btn ghost sm" data-act="ro-refresh">↻ Actualiser</button></div>` : "") + v(); renderSaveState();
   afterRender();
 }
@@ -829,6 +834,8 @@ async function xlsxRows(buf){
 function lxParse(rows){
   const hi = rows.findIndex(r => r.some(c => /^isin$/i.test(String(c).trim())) && r.some(c => /parts/i.test(c))); if (hi < 0) return null;
   const h = rows[hi].map(c => stripAcc(c)), idx = rx => h.findIndex(c => rx.test(c));
+  const P = {ytd:idx(/deb\.? annee/), w1:idx(/1 sem/), m1:idx(/1 mois/), m6:idx(/6 mois/), y3:idx(/3 ans/), y5:idx(/5 ans/), y10:idx(/10 ans/)};
+  const perfOf = row => { const o = {}; for (const [k, i] of Object.entries(P)){ if (i < 0) continue; const v = String(row[i] ?? "").replace("%", "").trim(); if (v !== "") { const n = parseMoney(v); if (n != null) o[k] = n / 100; } } return o; };
   const I = {contrat:idx(/contrat/), tit:idx(/titulaire 1|titulaire$/), prod:idx(/produit/), cat:idx(/^categorie/), name:idx(/nom du support|support/), isin:idx(/^isin$/), qty:idx(/parts/), price:idx(/cotation|valeur liquidative/), date:idx(/^date/), value:idx(/somme|montant|valorisation/), pru:idx(/revient/)};
   const num = v => typeof v === "number" ? v : /^-?\d+(\.\d+)?(e-?\d+)?$/i.test(String(v).trim()) ? +v : parseMoney(v);
   const r = {date:null, owner:null, sections:[]}, by = {};
@@ -839,7 +846,7 @@ function lxParse(rows){
     const value = num(row[I.value]) || 0, cat = stripAcc(row[I.cat] || "");
     if (/fonds? euro/.test(cat) || /^SUR0|EUROS?\b/i.test(isin + " " + row[I.name]) && !(num(row[I.price]) > 0)){ s.fe = round2(s.fe + value); continue; }
     const d = frDate(row[I.date]); if (d && (!r.date || d > r.date)) r.date = d;
-    s.lines.push({name:String(row[I.name] || isin).trim(), isin, qty:num(row[I.qty]) || 0, price:num(row[I.price]) || 0, value, pru:I.pru > -1 ? num(row[I.pru]) : null, date:d});
+    s.lines.push({name:String(row[I.name] || isin).trim(), isin, qty:num(row[I.qty]) || 0, price:num(row[I.price]) || 0, value, pru:I.pru > -1 ? num(row[I.pru]) : null, date:d, perf:perfOf(row)});
   }
   for (const s of r.sections) s.total = round2(s.lines.reduce((a, x) => a + x.value, 0) + s.fe);
   r.owner = r.sections[0]?.owner || null;
@@ -888,6 +895,7 @@ function invApply(r, map, cashOn){
       if (!sc){ sc = {id:uid(), name:x.name, isin:x.isin || "", symbol:"", currency:"EUR", price:x.price, priceDate:x.date || date}; S.data.securities[sc.id] = sc; }
       if (sc.toIdentify){ sc.name = x.name; delete sc.toIdentify; }
       if (!sc.symbol || sc.currency === "EUR"){ sc.price = x.price; sc.currency = "EUR"; sc.priceDate = x.date || date; sc.priceSource = "relevé"; }
+      if (x.perf && Object.keys(x.perf).length) sc.perf = {...x.perf, years:sc.perf?.years || {}, date:x.date || date, src:s.broker};
       seen.add(sc.id);
       const z = c.positions.find(z => z.secId === sc.id), q0 = z?.qty || 0, d = round2((x.qty - q0) * 1e6) / 1e6;
       if (Math.abs(d) <= 1e-6) continue;
@@ -961,6 +969,7 @@ function runCheck(a){
     ${Math.abs(gap) >= .01 ? `<div class="row" style="margin-top:12px"><button class="btn sm" data-act="ck-adjust" data-acc="${a.id}">Créer une ligne d'ajustement de ${eurS(gap)}</button><span class="faint" style="font-size:12px">en dernier recours : comptée en virement interne, sans effet sur le budget</span></div>` : ""}`;
 }
 const ACT10 = {
+  "perf-refresh": async () => { toast("Calcul des performances…"); S.data.securities && Object.values(S.data.securities).forEach(s => { if (s.perf && s.perf.src !== "Linxea") s.perf.date = ""; }); await refreshQuotes(true); },
   "tr-pdf": () => invStatementPick(),
   "ck-open": el => checkDialog(acc(el.dataset.id)),
   "ck-del": el => { const t = S.data.transactions.find(x => x.id === el.dataset.id); if (!t) return; makeBackup("avant-correction");
@@ -1960,11 +1969,100 @@ async function refreshQuotes(manual = false){
   }
   S.data.settings.fx ||= {};
   for (const c of curs){ try { const q = await yahooQuote(`EUR${c}=X`); S.data.settings.fx[c] = 1 / q.price; } catch { ko.push("taux " + c); } }
+  try { if (await refreshPerfs()) ok = ok || 1; } catch {}
   S.data.settings.quotesAt = new Date().toISOString();
   quotesBusy = false; S.ui.qmsg = ok || !ko.length ? "" : "Cours indisponibles (pas d'accès à Yahoo Finance). Les derniers cours connus sont utilisés.";
   if (ok) touch();
   if (manual) toast(ok ? `${ok} cours mis à jour${ko.length ? ` · ${ko.length} en échec` : ""}` : (Object.values(S.data.securities).some(s => s.symbol) ? "Impossible de joindre Yahoo Finance" : "Aucun titre n'a de symbole ou d'ISIN"));
   if (S.route === "placements" || S.route === "portfolio") render();
+}
+
+/* ----- Performance des portefeuilles : périodes, années civiles, rendement annualisé ----- */
+const PERF_KEYS = [["w1", "1 semaine", 7], ["m1", "1 mois", 30], ["m6", "6 mois", 182], ["ytd", "Depuis le 1er janvier", null], ["y1", "1 an", 365], ["y3", "3 ans", 3], ["y5", "5 ans", 5], ["y10", "10 ans", 10]];
+const PERF_ANN = new Set(["y3", "y5", "y10"]);       // annualisées
+async function yahooPerf(symbol){
+  const now = Date.now(), out = {date:todayISO(), src:"cours", years:{}};
+  const at = (ts, cl, t) => { let v = null; for (let i = 0; i < ts.length; i++){ if (ts[i] * 1000 > t) break; if (cl[i] != null) v = cl[i]; } return v; };
+  const d = await fetchJSON(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=1y&interval=1d`);
+  const rd = d?.chart?.result?.[0]; if (!rd) throw new Error("historique introuvable");
+  const ts = rd.timestamp || [], cl = rd.indicators?.adjclose?.[0]?.adjclose || rd.indicators?.quote?.[0]?.close || [], last = rd.meta?.regularMarketPrice ?? cl.filter(x => x != null).pop();
+  out.cur = rd.meta?.currency || "EUR";
+  const r = days => { const v = at(ts, cl, now - days * 864e5); return v ? last / v - 1 : null; };
+  out.w1 = r(7); out.m1 = r(30); out.m6 = r(182);
+  const jan1 = new Date(new Date().getFullYear(), 0, 1).getTime(); const vy = at(ts, cl, jan1 - 864e5); out.ytd = vy ? last / vy - 1 : null;
+  if (ts.length && ts[0] * 1000 <= now - 360 * 864e5) out.y1 = last / cl.find(x => x != null) - 1;
+  try {
+    const m = await fetchJSON(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=10y&interval=1mo`), rm = m?.chart?.result?.[0];
+    const mt = rm?.timestamp || [], mc = rm?.indicators?.adjclose?.[0]?.adjclose || rm?.indicators?.quote?.[0]?.close || [];
+    for (const [k, , n] of PERF_KEYS.filter(x => PERF_ANN.has(x[0]))){ const t = now - n * 365.25 * 864e5; if (mt.length && mt[0] * 1000 <= t + 40 * 864e5){ const v = at(mt, mc, t); if (v) out[k] = Math.pow(last / v, 1 / n) - 1; } }
+    const y0 = new Date().getFullYear();
+    for (let y = y0 - 4; y < y0; y++){ const a = at(mt, mc, new Date(y, 0, 1).getTime() - 864e5), b = at(mt, mc, new Date(y + 1, 0, 1).getTime() - 864e5); if (a && b && mt[0] * 1000 <= new Date(y - 1, 11, 20).getTime()) out.years[y] = b / a - 1; }
+  } catch {}
+  return out;
+}
+async function refreshPerfs(){
+  const held = new Set(); for (const p of ports()) if (p.valuation === "positions") for (const x of portfolioCalc(p).positions) held.add(x.secId);
+  let n = 0;
+  for (const id of held){ const s = sec(id); if (!s?.symbol) continue;
+    const fresh = s.perf && (s.perf.src === "Linxea" ? (Date.now() - new Date(s.perf.date)) / 864e5 < 20 : s.perf.date === todayISO());
+    if (fresh) continue;
+    try { const pf = await yahooPerf(s.symbol); if (s.perf?.src === "Linxea") pf.years = {...(s.perf.years || {}), ...pf.years}; s.perf = pf; n++; } catch {}
+  }
+  return n;
+}
+function portPerf(p, c){
+  const items = c.positions.map(x => ({v:x.value, perf:x.sec.perf || {}}));
+  const rate = p.fondsEuros?.rate, fe = c.fe || 0;
+  const total = items.reduce((a, x) => a + x.v, 0) + fe + (c.cash || 0);
+  const doy = (Date.now() - new Date(new Date().getFullYear(), 0, 1)) / 864e5;
+  const res = {}, src = new Set(items.map(x => x.perf.src).filter(Boolean));
+  for (const [k, , n] of PERF_KEYS){
+    let start = 0, end = 0, cov = 0;
+    const add = (v, r) => { if (r == null || !isFinite(r)) return; cov += v; if (PERF_ANN.has(k)){ start += v; end += v * r; } else { start += v / (1 + r); end += v; } };
+    for (const x of items) add(x.v, x.perf[k]);
+    if (fe && rate != null) add(fe, PERF_ANN.has(k) ? rate / 100 : rate / 100 * (k === "ytd" ? doy : n) / 365);
+    if (c.cash) add(c.cash, 0);
+    if (!cov || cov < total * (PERF_ANN.has(k) ? .4 : .6)) continue;
+    res[k] = {r: PERF_ANN.has(k) ? end / start : end / start - 1, cov:cov / total};
+  }
+  const years = {}; const ys = new Set(items.flatMap(x => Object.keys(x.perf.years || {})));
+  for (const y of [...ys].sort()){ let s0 = 0, e0 = 0, cov = 0; for (const x of items){ const r = x.perf.years?.[y]; if (r == null) continue; cov += x.v; s0 += x.v / (1 + r); e0 += x.v; }
+    if (fe && rate != null){ cov += fe; s0 += fe / (1 + rate / 100); e0 += fe; }
+    if (cov >= total * .6) years[y] = {r:e0 / s0 - 1, cov:cov / total}; }
+  return {res, years, src:[...src], feMissing: fe > 0 && rate == null};
+}
+function estimatedXirr(p, c){            // versements supposés réguliers chaque mois depuis l'ouverture
+  if (!p.openedAt || !c.cost || c.latent == null) return null;
+  const t0 = new Date(p.openedAt + "T12:00"), months = Math.max(1, Math.round((Date.now() - t0) / (30.44 * 864e5)));
+  if (months < 6) return null;
+  const invested = c.cost + (c.fe || 0), fl = [];
+  for (let i = 0; i < months; i++){ const d = new Date(t0); d.setMonth(d.getMonth() + i); fl.push({date:d.toISOString().slice(0, 10), amount:-invested / months}); }
+  fl.push({date:todayISO(), amount:c.value});
+  return xirr(fl);
+}
+const pctS = v => (v > 0 ? "+" : "") + pct(v);
+function perfCard(p, c, ir){
+  if (p.valuation !== "positions" || !c.positions.length) return "";
+  const pf = portPerf(p, c), est = ir == null ? estimatedXirr(p, c) : null;
+  const ann = ir != null ? {v:ir, t:"taux de rendement interne de vos versements"} : est != null ? {v:est, t:`estimé : versements supposés réguliers depuis ${new Date(p.openedAt + "T12:00").toLocaleDateString("fr-FR", {month:"long", year:"numeric"})}`} : null;
+  const chipsP = PERF_KEYS.filter(([k]) => pf.res[k]).map(([k, l]) => { const x = pf.res[k]; return `<div class="pchip ${x.r >= 0 ? "up" : "down"}"><div class="k">${l}${PERF_ANN.has(k) ? " · par an" : ""}</div><div class="v num">${pctS(x.r)}</div>${x.cov < .98 ? `<div class="c">sur ${Math.round(x.cov * 100)} % du portefeuille</div>` : ""}</div>`; }).join("");
+  const ys = Object.entries(pf.years), mx = Math.max(.01, ...ys.map(([, x]) => Math.abs(x.r)));
+  return `<div class="card" style="margin-top:16px"><div class="row" style="justify-content:space-between;margin-bottom:12px"><h2 style="margin:0">Performance</h2>${S.readOnly ? "" : `<button class="btn ghost sm" data-act="perf-refresh">↻ Recalculer</button>`}</div>
+    <div class="grid g3" style="gap:12px">
+      <div class="pchip big ${ann && ann.v < 0 ? "down" : "up"}"><div class="k">Rendement annualisé</div><div class="v num">${ann ? pctS(ann.v) : "—"}</div><div class="c">${ann ? esc(ann.t) : "indiquez la date d'ouverture (Modifier) pour l'estimer"}</div></div>
+      <div class="pchip big ${c.latent >= 0 ? "up" : "down"}"><div class="k">Plus-value depuis l'achat</div><div class="v num">${c.cost ? pctS(c.latent / c.cost) : "—"}</div><div class="c">${eurS(c.latent)} sur ${eur(c.cost)} investis${c.fe ? " (hors fonds euros)" : ""}</div></div>
+      <div class="pchip big ${(pf.res.ytd?.r ?? 0) >= 0 ? "up" : "down"}"><div class="k">Depuis le 1er janvier</div><div class="v num">${pf.res.ytd ? pctS(pf.res.ytd.r) : "—"}</div><div class="c">${pf.res.ytd ? "performance des supports détenus" : "en attente des cours"}</div></div>
+    </div>
+    ${chipsP ? `<h3 style="font-size:14px;margin:18px 0 8px">Par période</h3><div class="pchips">${chipsP}</div>` : `<div class="muted" style="margin-top:12px">Les performances par période apparaissent après l'import d'un relevé Linxea ou la mise à jour des cours.</div>`}
+    ${ys.length ? `<h3 style="font-size:14px;margin:18px 0 8px">Par année civile</h3><div class="bars">${ys.map(([y, x]) => `<div class="bar"><div class="lab">${y}</div><div class="track"><div class="fill" style="width:${(Math.abs(x.r) / mx * 100).toFixed(1)}%;background:${x.r >= 0 ? "var(--pos)" : "var(--neg)"}"></div></div><div class="num ${x.r >= 0 ? "pos" : "neg"}" style="text-align:right">${pctS(x.r)}</div></div>`).join("")}</div>` : ""}
+    <div class="faint" style="font-size:12px;margin-top:12px">Périodes et années : performance des supports actuellement détenus, pondérée par leur poids (sans tenir compte des achats et ventes de la période). Source : ${pf.src.map(s => s === "Linxea" ? "relevé Linxea" : "historique des cours Yahoo Finance (en devise de cotation)").join(" et ") || "—"}.${pf.feMissing ? " Fonds euros non compté : indiquez son taux (ligne Fonds euros) pour l'inclure." : ""}</div></div>`;
+}
+function perfTable(){
+  const list = ports().filter(p => p.valuation === "positions").map(p => { const c = portfolioCalc(p); return {p, c, pf:portPerf(p, c), ir:portfolioXirr(p, c) ?? estimatedXirr(p, c)}; }).filter(x => x.c.positions.length);
+  if (!list.length) return "";
+  const cell = x => x ? `<span class="num ${x.r >= 0 ? "pos" : "neg"}">${pctS(x.r)}</span>` : `<span class="faint">—</span>`;
+  return `<h2 class="sect">Performance des portefeuilles suivis ligne à ligne</h2><div class="card" style="padding:4px 8px;overflow-x:auto"><table class="t" style="min-width:720px"><thead><tr><th>Portefeuille</th><th class="r">Valeur</th><th class="r">Plus-value</th><th class="r">1 mois</th><th class="r">Depuis le 1er janv.</th><th class="r">1 an</th><th class="r">3 ans / an</th><th class="r">Annualisé</th></tr></thead><tbody>
+    ${list.map(({p, c, pf, ir}) => `<tr class="clk" data-act="open-port" data-id="${p.id}"><td><b style="font-weight:500">${esc(p.name)}</b></td><td class="r num">${eur(c.value)}</td><td class="r">${c.cost ? cell({r:c.latent / c.cost}) : "—"}</td><td class="r">${cell(pf.res.m1)}</td><td class="r">${cell(pf.res.ytd)}</td><td class="r">${cell(pf.res.y1)}</td><td class="r">${cell(pf.res.y3)}</td><td class="r">${ir != null ? cell({r:ir}) : `<span class="faint">—</span>`}</td></tr>`).join("")}</tbody></table></div>`;
 }
 
 /* ----- prévision ----- */
@@ -2048,6 +2146,7 @@ function viewPortfolio(){
     <div class="card kpi"><div class="label">Dividendes et plus-values réalisées</div><div class="value num">${eur(c.dividends + c.realized + c.interests)}</div><div class="hint">${eur(c.dividends)} dividendes · ${eurS(c.realized)} ventes${c.interests ? " · " + eur(c.interests) + " intérêts" : ""}</div></div>
     <div class="card kpi"><div class="label">Rendement annualisé</div><div class="value num">${ir != null ? pct(ir) : "—"}</div><div class="hint">${ir != null ? `sur ${eur(c.netDep)} versés (taux de rendement interne)` : "calculé à partir des versements saisis"}</div></div>
   </div>
+  ${perfCard(p, c, ir)}
   ${p.valuation === "positions" ? `<div class="card" style="margin-top:16px;padding:4px 8px;overflow-x:auto"><table class="t" style="min-width:760px"><thead><tr><th>Titre</th><th class="r">Quantité</th><th class="r">PRU</th><th class="r">Cours</th><th class="r">Valeur</th><th class="r">Plus-value</th><th class="r">Poids</th></tr></thead><tbody>
     ${c.positions.map(x => `<tr class="clk" data-act="edit-sec" data-id="${x.secId}"><td><b style="font-weight:500">${esc(x.sec.name)}</b> ${x.sec.toIdentify ? `<span class="tag st-warn">à identifier</span>` : ""}<div class="faint" style="font-size:12px">${esc([x.sec.symbol, x.sec.isin].filter(Boolean).join(" · ") || "sans symbole : cours manuel")}${x.sec.priceDate ? " · cours du " + new Date(x.sec.priceDate + "T12:00").toLocaleDateString("fr-FR") : ""}</div></td>
       <td class="r num">${num4(x.qty)}</td><td class="r num">${eur(x.pru)}</td><td class="r num">${eur(secPrice(x.sec))}${x.sec.currency && x.sec.currency !== "EUR" ? `<div class="faint" style="font-size:12px">${num4(x.sec.price)} ${esc(x.sec.currency)}</div>` : ""}</td><td class="r num"><b>${eur(x.value)}</b></td>

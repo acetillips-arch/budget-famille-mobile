@@ -223,7 +223,7 @@ table.t{width:100%;border-collapse:collapse}
      - Données     : un seul objet JSON (voir newData()), chiffré dans le fichier
      - Interface   : vues rendues en HTML, routage par #hash
    ===================================================================== */
-const APP_VERSION = "7.10.0";
+const APP_VERSION = "7.11.0";
 const DATA_FILENAME = "budget-foyer-donnees.json";
 const PBKDF2_ITER = 600000;
 
@@ -1962,14 +1962,24 @@ function generateInvPlans(){
 }
 
 /* ----- cours (Yahoo Finance, léger différé) ----- */
-async function fetchJSON(url){
+let netRoute = localStorage.getItem("bf-netroute") != null ? +localStorage.getItem("bf-netroute") : null;                    // index du chemin (direct ou relais) qui a fonctionné en dernier
+async function fetchJSON(url, timeout = 8000){
   const tries = [url, ...(S.data.settings.quoteProxies || []).map(px => px + encodeURIComponent(url))];
+  const order = netRoute != null && netRoute < tries.length ? [netRoute, ...tries.keys()].filter((v, i, a) => a.indexOf(v) === i) : [...tries.keys()];
   let last;
-  for (const u of tries){
-    try { const r = await fetch(u, {cache:"no-store"}); if (!r.ok) throw new Error("HTTP " + r.status); return await r.json(); }
-    catch (e) { last = e; }
+  for (const i of order){
+    const ac = new AbortController(), tm = setTimeout(() => ac.abort(), timeout);
+    try { const r = await fetch(tries[i], {cache:"no-store", signal:ac.signal}); if (!r.ok) throw new Error("HTTP " + r.status); const j = await r.json(); if (netRoute !== i){ netRoute = i; localStorage.setItem("bf-netroute", i); } return j; }
+    catch (e) { last = e.name === "AbortError" ? new Error("délai dépassé") : e; }
+    finally { clearTimeout(tm); }
   }
   throw last || new Error("réseau");
+}
+async function pool(items, n, fn){ let k = 0; await Promise.all(Array.from({length:Math.min(n, items.length)}, async () => { while (k < items.length){ const it = items[k++]; try { await fn(it); } catch {} } })); }
+function heldSecIds(){
+  const ids = new Set();
+  for (const p of ports()){ if (p.valuation === "positions") for (const x of portfolioCalc(p).positions) ids.add(x.secId); for (const pl of p.plans || []) if (pl.active && pl.secId) ids.add(pl.secId); }
+  return ids;
 }
 async function yahooQuote(symbol){
   const j = await fetchJSON(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=5d&interval=1d`);
@@ -1982,26 +1992,32 @@ async function yahooSearch(q){
 }
 let quotesBusy = false;
 async function refreshQuotes(manual = false){
-  if (quotesBusy || !S.data) return; quotesBusy = true; S.ui.qmsg = "Mise à jour des cours…"; if (S.route === "placements" || S.route === "portfolio") render();
-  let ok = 0, ko = [];
-  // ISIN sans symbole : on cherche le symbole automatiquement
-  for (const s of Object.values(S.data.securities)){
-    if (!s.symbol && s.isin){ try { const r = await yahooSearch(s.isin); if (r[0]){ s.symbol = r[0].symbol; } } catch {} }
+  if (quotesBusy || !S.data) return; quotesBusy = true;
+  const t0 = Date.now(), held = [...heldSecIds()].map(id => sec(id)).filter(Boolean), today = todayISO();
+  const show = msg => { S.ui.qmsg = msg; const el = document.getElementById("qmsg"); if (el) el.textContent = msg; else if (S.route === "placements" || S.route === "portfolio") render(); };
+  show("Mise à jour des cours…");
+  let ok = 0, ko = [], done = 0;
+  try {
+    // ISIN sans symbole : recherche du symbole (un échec n'est retenté qu'au bout de 7 jours)
+    const toFind = held.filter(s => !s.symbol && s.isin && !/^SUR0/i.test(s.isin) && !(s.symbolMiss && (Date.now() - new Date(s.symbolMiss)) / 864e5 < 7));
+    await pool(toFind, 4, async s => { try { const r = await yahooSearch(s.isin); if (r[0]){ s.symbol = r[0].symbol; delete s.symbolMiss; } else s.symbolMiss = today; } catch { s.symbolMiss = today; } });
+    const withSym = held.filter(s => s.symbol), curs = new Set();
+    await pool(withSym, 6, async s => {
+      if (Date.now() - t0 > 60000){ ko.push(s.name); return; }
+      try { const q = await yahooQuote(s.symbol); s.price = q.price; s.currency = q.currency; s.priceDate = q.time; s.priceSource = "auto"; if (!s.nameLocked && q.name && s.toIdentify){ s.name = q.name; delete s.toIdentify; } ok++; if (q.currency !== "EUR") curs.add(q.currency === "GBp" ? "GBP" : q.currency); }
+      catch { ko.push(s.name); }
+      show(`Mise à jour des cours… ${++done}/${withSym.length}`);
+    });
+    S.data.settings.fx ||= {};
+    await pool([...curs], 3, async c => { try { const q = await yahooQuote(`EUR${c}=X`); S.data.settings.fx[c] = 1 / q.price; } catch { ko.push("taux " + c); } });
+  } finally {
+    S.data.settings.quotesAt = new Date().toISOString();
+    quotesBusy = false; S.ui.qmsg = ok || !ko.length ? "" : "Cours indisponibles (pas d'accès à Yahoo Finance). Les derniers cours connus sont utilisés.";
   }
-  const curs = new Set();
-  for (const s of Object.values(S.data.securities)){
-    if (!s.symbol) continue;
-    try { const q = await yahooQuote(s.symbol); s.price = q.price; s.currency = q.currency; s.priceDate = q.time; s.priceSource = "auto"; if (!s.nameLocked && q.name && s.toIdentify){ s.name = q.name; delete s.toIdentify; } ok++; if (q.currency !== "EUR") curs.add(q.currency === "GBp" ? "GBP" : q.currency); }
-    catch (e) { ko.push(s.name); }
-  }
-  S.data.settings.fx ||= {};
-  for (const c of curs){ try { const q = await yahooQuote(`EUR${c}=X`); S.data.settings.fx[c] = 1 / q.price; } catch { ko.push("taux " + c); } }
-  try { if (await refreshPerfs()) ok = ok || 1; } catch {}
-  S.data.settings.quotesAt = new Date().toISOString();
-  quotesBusy = false; S.ui.qmsg = ok || !ko.length ? "" : "Cours indisponibles (pas d'accès à Yahoo Finance). Les derniers cours connus sont utilisés.";
   if (ok) touch();
-  if (manual) toast(ok ? `${ok} cours mis à jour${ko.length ? ` · ${ko.length} en échec` : ""}` : (Object.values(S.data.securities).some(s => s.symbol) ? "Impossible de joindre Yahoo Finance" : "Aucun titre n'a de symbole ou d'ISIN"));
+  if (manual) toast(ok ? `${ok} cours mis à jour en ${Math.round((Date.now() - t0) / 1000)} s${ko.length ? ` · ${ko.length} en échec` : ""}` : (held.some(s => s.symbol) ? "Impossible de joindre Yahoo Finance" : "Aucun titre n'a de symbole ou d'ISIN"));
   if (S.route === "placements" || S.route === "portfolio") render();
+  if (ok) refreshPerfs().then(n => { if (n){ touch(); if (S.route === "placements" || S.route === "portfolio") render(); } }).catch(() => {});   // performances en arrière-plan
 }
 
 /* ----- Performance des portefeuilles : périodes, années civiles, rendement annualisé ----- */
@@ -2027,14 +2043,13 @@ async function yahooPerf(symbol){
   } catch {}
   return out;
 }
+let perfBusy = false;
 async function refreshPerfs(){
-  const held = new Set(); for (const p of ports()) if (p.valuation === "positions") for (const x of portfolioCalc(p).positions) held.add(x.secId);
-  let n = 0;
-  for (const id of held){ const s = sec(id); if (!s?.symbol) continue;
-    const fresh = s.perf && (s.perf.src === "Linxea" ? (Date.now() - new Date(s.perf.date)) / 864e5 < 20 : s.perf.date === todayISO());
-    if (fresh) continue;
-    try { const pf = await yahooPerf(s.symbol); if (s.perf?.src === "Linxea") pf.years = {...(s.perf.years || {}), ...pf.years}; s.perf = pf; n++; } catch {}
-  }
+  if (perfBusy) return 0; perfBusy = true; let n = 0;
+  try {
+    const list = [...heldSecIds()].map(id => sec(id)).filter(s => s?.symbol && !(s.perf && (s.perf.src === "Linxea" ? (Date.now() - new Date(s.perf.date)) / 864e5 < 20 : s.perf.date === todayISO())));
+    await pool(list, 4, async s => { const pf = await yahooPerf(s.symbol); if (s.perf?.src === "Linxea") pf.years = {...(s.perf.years || {}), ...pf.years}; s.perf = pf; n++; });
+  } finally { perfBusy = false; }
   return n;
 }
 function portPerf(p, c){
@@ -2138,7 +2153,7 @@ function viewPlacements(){
   const byType = Object.keys(PTYPES).map(t => [t, list.filter(([p]) => p.type === t)]).filter(([, l]) => l.length);
   return `<div class="head"><div><h1>Placements</h1><div class="sub">PEA, comptes-titres, assurances-vie, épargne salariale et retraite.${q ? ` Cours du ${new Date(q).toLocaleString("fr-FR", {day:"2-digit", month:"short", hour:"2-digit", minute:"2-digit"})}.` : ""}</div></div>
     <div class="row">${S.data.invSeedDone ? "" : `<button class="btn" data-act="inv-seed">⇩ Reprendre les placements de l'Excel</button>`}<button class="btn" data-act="tr-pdf">⇪ Importer un relevé (Trade Republic, Linxea)</button><button class="btn" data-act="quotes" ${quotesBusy ? "disabled" : ""}>↻ ${quotesBusy ? "Mise à jour…" : "Actualiser les cours"}</button><button class="btn primary" data-act="add-port">＋ Portefeuille</button></div></div>
-  ${S.ui.qmsg ? `<div class="banner">${esc(S.ui.qmsg)}</div>` : ""}
+  ${S.ui.qmsg ? `<div class="banner" id="qmsg">${esc(S.ui.qmsg)}</div>` : ""}
   ${toId ? `<div class="banner"><span>🔎 ${toId} titre(s) à identifier : leur nom a été perdu dans l'Excel. Ouvrez le portefeuille et cliquez sur le titre pour indiquer son nom et son symbole boursier (ou ISIN), afin d'avoir le cours automatique.</span></div>` : ""}
   <div class="grid g4">
     <div class="card kpi hero"><div class="label">Valeur totale</div><div class="value num">${eur(tot)}</div><div class="hint">${list.length} portefeuilles</div></div>

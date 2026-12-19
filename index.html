@@ -223,7 +223,7 @@ table.t{width:100%;border-collapse:collapse}
      - Données     : un seul objet JSON (voir newData()), chiffré dans le fichier
      - Interface   : vues rendues en HTML, routage par #hash
    ===================================================================== */
-const APP_VERSION = "7.9.0";
+const APP_VERSION = "7.10.0";
 const DATA_FILENAME = "budget-foyer-donnees.json";
 const PBKDF2_ITER = 600000;
 
@@ -807,6 +807,28 @@ function trParse(lines){
   const cto = r.sections.find(s => s.key === "CTO"); if (cto && cash != null) cto.cash = cash;
   return r;
 }
+function boParse(lines){         // Boursorama : « Relevé compte titres » (PEA ou CTO)
+  const all = lines.map(l => l.join(" ")); if (!all.some(t => /RELEVE COMPTE TITRES/i.test(t))) return null;
+  const r = {date:null, owner:null, sections:[]};
+  for (const t of all){ const m = t.match(/Valoris[ée] au (\d{2}\/\d{2}\/\d{4})/i); if (m){ r.date = frDate(m[1]); break; } }
+  for (const t of all.slice(0, 20)) r.owner ||= ownerIn(t);
+  const isPEA = all.some(t => /Compte PEA/i.test(t));
+  const s = {key:isPEA ? "PEA" : "CTO", broker:"Boursorama", title:isPEA ? "PEA Boursorama" : "Compte-titres Boursorama", lines:[], total:null, cash:null, owner:r.owner};
+  const isNum = x => /^-?[\d  ]+([.,]\d+)?$/.test(String(x).trim());
+  for (const l of lines){
+    const nm = (l[1] || "").match(/^(.*?)\s*\(([A-Z]{2}[A-Z0-9]{9}\d)\)$/);
+    if (isNum(l[0]) && nm){ const nums = l.slice(2).filter(isNum).map(parseMoney), qty = parseMoney(l[0]);
+      if (nums.length < 2 || !qty) continue;
+      const value = nums[1], cours = nums[0], price = Math.abs(cours * qty - value) <= value * .01 ? cours : round2(value / qty * 1e4) / 1e4;
+      s.lines.push({name:nm[1].trim(), isin:nm[2], qty, price, value, pru:nums.length >= 4 ? nums[nums.length - 1] : null, date:r.date}); continue; }
+    const t = l.join(" ");
+    if (/^TOTAL DU PORTEFEUILLE/i.test(t)) s.total = parseMoney(l[l.length - 1].replace(/EUR/i, ""));
+    if (/^SOLDE ESPECES/i.test(t)) s.cash = parseMoney(l[l.length - 1].replace(/EUR/i, ""));
+  }
+  if (s.total == null) s.total = round2(s.lines.reduce((a, x) => a + x.value, 0));
+  if (s.lines.length) r.sections.push(s);
+  return r;
+}
 /* lecture minimale d'un classeur .xlsx (zip + XML), première feuille */
 async function xlsxRows(buf){
   const u8 = new Uint8Array(buf), dv = new DataView(buf), files = {};
@@ -860,8 +882,8 @@ async function invStatementPick(){
   const inp = document.createElement("input"); inp.type = "file"; inp.accept = ".pdf,.xlsx,application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
   inp.onchange = async () => { const f = inp.files[0]; if (!f) return;
     try { const buf = await f.arrayBuffer(); let r = null;
-      if (/\.pdf$/i.test(f.name)) r = trParse(await pdfLines(buf)); else if (/\.xlsx$/i.test(f.name)) r = lxParse(await xlsxRows(buf));
-      if (!r || !r.sections.length) return toast("Relevé non reconnu : utilisez l'« État du patrimoine net » de Trade Republic (PDF) ou l'export Excel de Linxea.");
+      if (/\.pdf$/i.test(f.name)){ const L = await pdfLines(buf); r = boParse(L) || trParse(L); } else if (/\.xlsx$/i.test(f.name)) r = lxParse(await xlsxRows(buf));
+      if (!r || !r.sections.length) return toast("Relevé non reconnu : utilisez l'« État du patrimoine net » de Trade Republic (PDF), le relevé de compte titres Boursorama (PDF) ou l'export Excel de Linxea.");
       invDialog(r); } catch (e) { console.error(e); toast("Lecture du fichier impossible : " + e.message); } };
   inp.click();
 }
@@ -890,21 +912,26 @@ function invApply(r, map, cashOn){
     if (!p){ p = {id:uid(), name:`${PTYPES[s.key]} ${s.broker} ${O[owner] || ""}`.trim(), type:s.key, broker:s.broker, owner, color:PALETTE[ports().length % PALETTE.length], valuation:"positions", manualValue:null, manualDate:null, cash:0, fondsEuros:null, openedAt:"", expectedReturn:DEF_RET[s.key] || 6, plans:[], note:""}; S.data.portfolios.push(p); }
     const c = portfolioCalc(p), first = p.valuation === "manual" || !c.positions.length, seen = new Set();
     if (!new RegExp(s.broker.split(" ")[0], "i").test(p.broker || "")) p.broker = s.broker;
+    const unknown = c.positions.filter(z => !z.sec.isin), used = new Set();
     for (const x of s.lines){
-      let sc = Object.values(S.data.securities).find(z => x.isin && z.isin === x.isin);
+      let sc = Object.values(S.data.securities).find(z => x.isin && z.isin === x.isin), mz = null;
+      if (!sc || !c.positions.some(z => z.secId === sc.id)){ const u = unknown.find(z => !used.has(z.secId) && Math.abs(z.qty - x.qty) < 1e-6);
+        if (u){ used.add(u.secId); mz = u; if (sc && sc.id !== u.secId){ for (const o of S.data.invOps) if (o.secId === u.secId) o.secId = sc.id; delete S.data.securities[u.secId]; } else { sc = u.sec; sc.isin = x.isin; sc.name = x.name; delete sc.toIdentify; } } }
       if (!sc){ sc = {id:uid(), name:x.name, isin:x.isin || "", symbol:"", currency:"EUR", price:x.price, priceDate:x.date || date}; S.data.securities[sc.id] = sc; }
       if (sc.toIdentify){ sc.name = x.name; delete sc.toIdentify; }
-      if (!sc.symbol || sc.currency === "EUR"){ sc.price = x.price; sc.currency = "EUR"; sc.priceDate = x.date || date; sc.priceSource = "relevé"; }
+      if ((!sc.symbol || sc.currency === "EUR") && !(sc.priceDate && sc.priceDate > (x.date || date))){ sc.price = x.price; sc.currency = "EUR"; sc.priceDate = x.date || date; sc.priceSource = "relevé"; }
       if (x.perf && Object.keys(x.perf).length) sc.perf = {...x.perf, years:sc.perf?.years || {}, date:x.date || date, src:s.broker};
       seen.add(sc.id);
-      const z = c.positions.find(z => z.secId === sc.id), q0 = z?.qty || 0, d = round2((x.qty - q0) * 1e6) / 1e6;
-      if (Math.abs(d) <= 1e-6) continue;
+      const z = mz || c.positions.find(z => z.secId === sc.id), q0 = z?.qty || 0, d = round2((x.qty - q0) * 1e6) / 1e6;
+      if (Math.abs(d) <= 1e-6){ const own = S.data.invOps.filter(o => o.pid === p.id && o.secId === sc.id);    // prix de revient du relevé si la ligne n'a que des positions de départ
+        if (x.pru && own.length && own.every(o => o.type === "reprise") && own.some(o => Math.abs(o.price - x.pru) > 1e-6)) own.forEach(o => { o.price = x.pru; o.note = (o.note || "") + ` · prix de revient du ${src.toLowerCase()}`; });
+        continue; }
       let price = x.price, note = src;
       if (first){ price = x.pru || x.price; if (!x.pru) note += " · prix de revient inconnu : cours du relevé"; }
       else if (d > 0 && x.pru){ const pa = (x.qty * x.pru - (z?.cost || 0)) / d; if (pa > 0 && pa < x.price * 3) price = pa; }
       S.data.invOps.push({id:uid(), pid:p.id, date, type:first ? "reprise" : d > 0 ? "achat" : "vente", secId:sc.id, qty:Math.abs(d), price:round2(price * 1e4) / 1e4, fees:0, note, source:"releve"});
     }
-    for (const z of c.positions) if (!seen.has(z.secId)) S.data.invOps.push({id:uid(), pid:p.id, date, type:"vente", secId:z.secId, qty:z.qty, price:secPrice(z.sec), fees:0, note:`Absent du ${src.toLowerCase()}`, source:"releve"});
+    for (const z of c.positions) if (!seen.has(z.secId) && !used.has(z.secId)) if (!z.sec.isin && S.data.invOps.filter(o => o.pid === p.id && o.secId === z.secId).every(o => o.type === "reprise")) S.data.invOps = S.data.invOps.filter(o => !(o.pid === p.id && o.secId === z.secId)); else S.data.invOps.push({id:uid(), pid:p.id, date, type:"vente", secId:z.secId, qty:z.qty, price:secPrice(z.sec), fees:0, note:`Absent du ${src.toLowerCase()}`, source:"releve"});
     p.valuation = "positions";
     if (s.fe != null && s.key === "AV") p.fondsEuros = {value:round2(s.fe), rate:p.fondsEuros?.rate ?? null, date};
     if (cashOn[i] && s.cash != null) p.cash = round2(s.cash); else if (s.resetCash) p.cash = 0;

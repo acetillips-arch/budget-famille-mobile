@@ -218,7 +218,7 @@ table.t{width:100%;border-collapse:collapse}
      - Données     : un seul objet JSON (voir newData()), chiffré dans le fichier
      - Interface   : vues rendues en HTML, routage par #hash
    ===================================================================== */
-const APP_VERSION = "7.7.0";
+const APP_VERSION = "7.8.0";
 const DATA_FILENAME = "budget-foyer-donnees.json";
 const PBKDF2_ITER = 600000;
 
@@ -778,79 +778,130 @@ async function pdfLines(buf){
   return lines.filter(l => l.length);
 }
 
-/* ----- Relevé Trade Republic « État du patrimoine net » → mise à jour des portefeuilles ----- */
-const frDate = s => { const m = String(s || "").match(/(\d{2})\.(\d{2})\.(\d{4})/); return m ? `${m[3]}-${m[2]}-${m[1]}` : null; };
+/* ----- Relevés de placements : Trade Republic (PDF « État du patrimoine net ») et Linxea (export Excel) ----- */
+const frDate = s => { const m = String(s || "").match(/(\d{2})[./](\d{2})[./](\d{4})/); return m && m[3] !== "0001" ? `${m[3]}-${m[2]}-${m[1]}` : null; };
+const ownerIn = txt => { const u = stripAcc(txt).toUpperCase(); for (const [k, n] of Object.entries(OWNERS())) if (n && u.includes(stripAcc(n).toUpperCase())) return k; return null; };
 function trParse(lines){
-  const r = {date:null, owner:null, sections:[]}; let sec = null, pos = null, cashMode = false;
-  const O = OWNERS();
-  for (const l of lines.slice(0, 8)) for (const [k, n] of Object.entries(O)) if (n && l.join(" ").toUpperCase().includes(stripAcc(n).toUpperCase())) r.owner ||= k;
+  const r = {date:null, owner:null, sections:[]}; let sec = null, pos = null, cashMode = false, cash = null;
+  for (const l of lines.slice(0, 8)) r.owner ||= ownerIn(l.join(" "));
   for (const l of lines){
     const j = l.join(" "), u = stripAcc(j).toUpperCase();
     if (!r.date && (l[0] === "DATE" || /^au \d{2}\.\d{2}\.\d{4}$/.test(j))) r.date = frDate(j);
-    if (l.length === 1 && u === "COMPTE-TITRES"){ sec = {key:"CTO", title:"Compte-titres", lines:[], cash:null, total:null}; r.sections.push(sec); cashMode = false; continue; }
-    if (l.length === 1 && u === "PLAN D'EPARGNE EN ACTIONS"){ sec = {key:"PEA", title:"Plan d'épargne en actions", lines:[], cash:null, total:null}; r.sections.push(sec); cashMode = false; continue; }
+    if (l.length === 1 && u === "COMPTE-TITRES"){ sec = {key:"CTO", broker:"Trade Republic", title:"Compte-titres", lines:[], total:null}; r.sections.push(sec); cashMode = false; continue; }
+    if (l.length === 1 && u === "PLAN D'EPARGNE EN ACTIONS"){ sec = {key:"PEA", broker:"Trade Republic", title:"Plan d'épargne en actions", lines:[], total:null}; r.sections.push(sec); cashMode = false; continue; }
     if (l.length === 1 && u === "ESPECES"){ cashMode = true; continue; }
-    if (cashMode && l.length >= 2 && /^compte courant/i.test(l[0])){ r.cash = parseMoney(l[l.length - 1].replace(/EUR/i, "")); cashMode = false; continue; }
+    if (cashMode && l.length >= 2 && /^compte courant/i.test(l[0])){ cash = parseMoney(l[l.length - 1].replace(/EUR/i, "")); cashMode = false; continue; }
     if (!sec) continue;
     const q = l[0].match(/^([\d.,]+)\s*Pi[eè]ces?$/i);
     if (q && l.length >= 4){ pos = {qty:parseMoney(q[1]), name:l[1], price:parseMoney(l[l.length - 2]), value:parseMoney(l[l.length - 1]), isin:null, date:null}; sec.lines.push(pos); continue; }
-    if (pos && !pos.date && frDate(l[l.length - 1]) && l.length === 2){ pos.date = frDate(l[l.length - 1]); continue; }
+    if (pos && !pos.date && l.length === 2 && frDate(l[1])){ pos.date = frDate(l[1]); continue; }
     const im = j.match(/^ISIN:\s*([A-Z]{2}[A-Z0-9]{9}\d)/); if (im && pos){ pos.isin = im[1]; continue; }
     if ((/^NOMBRE DE POSITIONS/i.test(l[0]) || /^:\s*\d+$/.test(l[0])) && l.length >= 2){ sec.total = parseMoney(l[l.length - 1].replace(/EUR/i, "")); pos = null; }
   }
   r.sections = r.sections.filter(s => s.lines.length);
+  const cto = r.sections.find(s => s.key === "CTO"); if (cto && cash != null) cto.cash = cash;
   return r;
 }
-function trGuess(key, owner){
-  const P = ports().filter(p => p.type === key), tr = p => /trade/i.test(p.broker || "");
-  return (P.find(p => tr(p) && p.owner === owner) || P.find(p => tr(p) && !owner) || P.find(p => p.owner === owner && !tr(p) && key === "PEA") || {}).id || "new";
+/* lecture minimale d'un classeur .xlsx (zip + XML), première feuille */
+async function xlsxRows(buf){
+  const u8 = new Uint8Array(buf), dv = new DataView(buf), files = {};
+  let e = u8.length - 22; while (e >= 0 && dv.getUint32(e, true) !== 0x06054b50) e--; if (e < 0) throw new Error("fichier Excel illisible");
+  let p = dv.getUint32(e + 16, true); const n = dv.getUint16(e + 10, true);
+  for (let i = 0; i < n; i++){
+    const meth = dv.getUint16(p + 10, true), csize = dv.getUint32(p + 20, true), nl = dv.getUint16(p + 28, true), xl = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true), off = dv.getUint32(p + 42, true);
+    const name = new TextDecoder().decode(u8.subarray(p + 46, p + 46 + nl)); files[name] = {meth, csize, off}; p += 46 + nl + xl + cl;
+  }
+  const read = async name => { const f = files[name]; if (!f) return null; const lnl = dv.getUint16(f.off + 26, true), lxl = dv.getUint16(f.off + 28, true), d = u8.subarray(f.off + 30 + lnl + lxl, f.off + 30 + lnl + lxl + f.csize);
+    const raw = f.meth === 8 ? new Uint8Array(await new Response(new Blob([d]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer()) : d; return new TextDecoder().decode(raw); };
+  const ent = s => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_, c) => String.fromCharCode(+c)).replace(/&amp;/g, "&");
+  const ssx = await read("xl/sharedStrings.xml"), ss = ssx ? [...ssx.matchAll(/<(?:\w+:)?si>([\s\S]*?)<\/(?:\w+:)?si>/g)].map(m => ent([...m[1].matchAll(/<(?:\w+:)?t[^>]*>([\s\S]*?)<\/(?:\w+:)?t>/g)].map(x => x[1]).join(""))) : [];
+  const sheet = await read(Object.keys(files).filter(k => /^xl\/worksheets\/sheet\d+\.xml$/.test(k)).sort()[0]); if (!sheet) throw new Error("feuille introuvable");
+  const col = ref => { let c = 0; for (const ch of ref.replace(/\d+/g, "")) c = c * 26 + ch.charCodeAt(0) - 64; return c - 1; };
+  return [...sheet.matchAll(/<(?:\w+:)?row\b[^>]*>([\s\S]*?)<\/(?:\w+:)?row>/g)].map(rm => { const row = [];
+    for (const cm of rm[1].matchAll(/<(?:\w+:)?c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:\w+:)?c>)/g)){
+      const at = cm[1], ref = (at.match(/\br="([A-Z]+)\d+"/) || [])[1], t = (at.match(/\bt="(\w+)"/) || [])[1], inner = cm[2] || "";
+      const v = (inner.match(/<(?:\w+:)?v>([\s\S]*?)<\/(?:\w+:)?v>/) || [])[1], is = [...inner.matchAll(/<(?:\w+:)?t[^>]*>([\s\S]*?)<\/(?:\w+:)?t>/g)].map(x => x[1]).join("");
+      const val = t === "s" ? ss[+v] ?? "" : t === "inlineStr" ? ent(is) : v == null ? "" : ent(v);
+      row[ref ? col(ref) : row.length] = val;
+    }
+    return Array.from(row, x => x ?? ""); });
 }
-async function trPdfPick(){
-  const inp = document.createElement("input"); inp.type = "file"; inp.accept = "application/pdf,.pdf";
+function lxParse(rows){
+  const hi = rows.findIndex(r => r.some(c => /^isin$/i.test(String(c).trim())) && r.some(c => /parts/i.test(c))); if (hi < 0) return null;
+  const h = rows[hi].map(c => stripAcc(c)), idx = rx => h.findIndex(c => rx.test(c));
+  const I = {contrat:idx(/contrat/), tit:idx(/titulaire 1|titulaire$/), prod:idx(/produit/), cat:idx(/^categorie/), name:idx(/nom du support|support/), isin:idx(/^isin$/), qty:idx(/parts/), price:idx(/cotation|valeur liquidative/), date:idx(/^date/), value:idx(/somme|montant|valorisation/), pru:idx(/revient/)};
+  const num = v => typeof v === "number" ? v : /^-?\d+(\.\d+)?(e-?\d+)?$/i.test(String(v).trim()) ? +v : parseMoney(v);
+  const r = {date:null, owner:null, sections:[]}, by = {};
+  for (const row of rows.slice(hi + 1)){
+    const isin = String(row[I.isin] || "").trim(); if (!isin && !row[I.name]) continue;
+    const key = String(row[I.contrat] || "?").trim();
+    const s = by[key] ||= (r.sections.push({key:"AV", broker:"Linxea", title:`${row[I.prod] || "Assurance-vie"} · contrat ${key}`, owner:ownerIn(row[I.tit] || ""), lines:[], fe:0, resetCash:true}), r.sections[r.sections.length - 1]);
+    const value = num(row[I.value]) || 0, cat = stripAcc(row[I.cat] || "");
+    if (/fonds? euro/.test(cat) || /^SUR0|EUROS?\b/i.test(isin + " " + row[I.name]) && !(num(row[I.price]) > 0)){ s.fe = round2(s.fe + value); continue; }
+    const d = frDate(row[I.date]); if (d && (!r.date || d > r.date)) r.date = d;
+    s.lines.push({name:String(row[I.name] || isin).trim(), isin, qty:num(row[I.qty]) || 0, price:num(row[I.price]) || 0, value, pru:I.pru > -1 ? num(row[I.pru]) : null, date:d});
+  }
+  for (const s of r.sections) s.total = round2(s.lines.reduce((a, x) => a + x.value, 0) + s.fe);
+  r.owner = r.sections[0]?.owner || null;
+  return r.sections.length ? r : null;
+}
+function invGuess(s, owner){
+  const P = ports().filter(p => p.type === s.key), rx = new RegExp(s.broker.split(" ")[0], "i"), br = p => rx.test(p.broker || "") || rx.test(p.name || "");
+  return (P.find(p => br(p) && p.owner === owner) || P.find(p => br(p) && !owner) || P.find(p => p.owner === owner && !br(p) && s.key === "PEA") || {}).id || "new";
+}
+async function invStatementPick(){
+  const inp = document.createElement("input"); inp.type = "file"; inp.accept = ".pdf,.xlsx,application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
   inp.onchange = async () => { const f = inp.files[0]; if (!f) return;
-    try { const lines = await pdfLines(await f.arrayBuffer()), r = trParse(lines);
-      if (!r.sections.length) return toast("Aucune position trouvée : est-ce bien l'« État du patrimoine net » de Trade Republic ?");
-      trDialog(r); } catch (e) { console.error(e); toast("Lecture du PDF impossible : " + e.message); } };
+    try { const buf = await f.arrayBuffer(); let r = null;
+      if (/\.pdf$/i.test(f.name)) r = trParse(await pdfLines(buf)); else if (/\.xlsx$/i.test(f.name)) r = lxParse(await xlsxRows(buf));
+      if (!r || !r.sections.length) return toast("Relevé non reconnu : utilisez l'« État du patrimoine net » de Trade Republic (PDF) ou l'export Excel de Linxea.");
+      invDialog(r); } catch (e) { console.error(e); toast("Lecture du fichier impossible : " + e.message); } };
   inp.click();
 }
-function trDialog(r){
-  const O = OWNERS(), owner = r.owner || "joachim";
-  const opts = (key, sel) => `<option value="new" ${sel === "new" ? "selected" : ""}>＋ Créer « ${esc(PTYPES[key])} Trade Republic ${esc(O[owner] || "")} »</option>` + ports().filter(p => p.valuation !== undefined).map(p => `<option value="${p.id}" ${p.id === sel ? "selected" : ""}>${esc(p.name)}${p.type !== key ? " (" + esc(p.type) + ")" : ""}</option>`).join("");
-  const body = r.sections.map((s, i) => { const sel = trGuess(s.key, owner), p = port(sel), cur = p ? portfolioCalc(p) : null;
-    const qOf = isin => { if (!cur) return 0; const x = cur.positions.find(x => x.sec.isin === isin); return x ? x.qty : 0; };
-    const sum = round2(s.lines.reduce((a, x) => a + x.value, 0));
-    return `<div class="card soft" style="padding:12px;margin-bottom:12px"><div class="row" style="justify-content:space-between"><b>${esc(s.title)}</b><span class="num">${eur(s.total ?? sum)}</span></div>
-      <label class="f" style="margin-top:8px">Portefeuille à mettre à jour<select class="tr-map" data-i="${i}">${opts(s.key, sel)}</select></label>
+function invDialog(r){
+  const O = OWNERS();
+  const opts = (s, own, sel) => `<option value="new" ${sel === "new" ? "selected" : ""}>＋ Créer « ${esc(PTYPES[s.key])} ${esc(s.broker)} ${esc(O[own] || "")} »</option>` + ports().map(p => `<option value="${p.id}" ${p.id === sel ? "selected" : ""}>${esc(p.name)}${p.type !== s.key ? " (" + esc(p.type) + ")" : ""}</option>`).join("");
+  const body = r.sections.map((s, i) => { const own = s.owner || r.owner || "joachim", sel = invGuess(s, own), p = port(sel), cur = p ? portfolioCalc(p) : null;
+    const qOf = isin => cur?.positions.find(x => x.sec.isin === isin)?.qty || 0;
+    return `<div class="card soft" style="padding:12px;margin-bottom:12px"><div class="row" style="justify-content:space-between"><b>${esc(s.title)}</b><span class="num">${eur(s.total ?? 0)}</span></div>
+      <label class="f" style="margin-top:8px">Portefeuille à mettre à jour<select class="inv-map" data-i="${i}">${opts(s, own, sel)}</select></label>
       ${p && p.valuation === "manual" ? `<div class="faint" style="font-size:12px;margin-top:4px">Valeur actuelle saisie à la main : ${eur(cur.value)}. Il passera en suivi ligne à ligne.</div>` : ""}
-      ${p && p.broker && !/trade/i.test(p.broker) ? `<div class="faint" style="font-size:12px;margin-top:4px">Courtier enregistré : ${esc(p.broker)}. Il sera corrigé en Trade Republic.</div>` : ""}
-      <table class="t mini" style="margin-top:8px"><thead><tr><th>Titre</th><th class="r">Parts</th><th class="r">Cours</th><th class="r">Valeur</th></tr></thead><tbody>${s.lines.map(x => { const q0 = qOf(x.isin), d = round2((x.qty - q0) * 1e6) / 1e6;
-        return `<tr><td>${esc(x.name)}<div class="faint" style="font-size:11px">${esc(x.isin || "")}</div></td><td class="r num">${num4(x.qty)}${p && Math.abs(d) > 1e-6 ? `<div class="faint" style="font-size:11px">${q0 ? (d > 0 ? "+" : "") + num4(d) : "nouveau"}</div>` : ""}</td><td class="r num">${eur(x.price)}</td><td class="r num">${eur(x.value)}</td></tr>`; }).join("")}</tbody></table>
-      ${s.key === "CTO" && r.cash != null ? `<label class="row" style="gap:8px;margin-top:8px;font-size:13px"><input type="checkbox" class="tr-cash" data-i="${i}" checked> Espèces ${eur(r.cash)} : liquidités de ce portefeuille</label>` : ""}</div>`; }).join("");
-  modal({title:"Relevé Trade Republic du " + (r.date ? new Date(r.date + "T12:00").toLocaleDateString("fr-FR") : "?"), body:`<p class="muted" style="margin-top:0">L'appli met les parts et les cours à la date du relevé. Un écart de parts est enregistré comme achat ou vente au cours du relevé. Une copie de sauvegarde est faite avant.</p>${body}`,
-    buttons:[{label:"Annuler"}, {label:"Mettre à jour", cls:"primary", keep:true, run:() => { const map = [...document.querySelectorAll(".tr-map")].map(x => x.value), cashOn = [...document.querySelectorAll(".tr-cash")].reduce((a, x) => (a[x.dataset.i] = x.checked, a), {}); closeModal(); trApply(r, map, cashOn); }}]});
+      ${p && p.broker && !new RegExp(s.broker.split(" ")[0], "i").test(p.broker) ? `<div class="faint" style="font-size:12px;margin-top:4px">Courtier enregistré : ${esc(p.broker)}. Il sera corrigé en ${esc(s.broker)}.</div>` : ""}
+      <table class="t mini" style="margin-top:8px"><thead><tr><th>Support</th><th class="r">Parts</th><th class="r">Cours</th><th class="r">Valeur</th></tr></thead><tbody>${s.lines.map(x => { const q0 = qOf(x.isin), d = round2((x.qty - q0) * 1e6) / 1e6;
+        return `<tr><td style="white-space:normal;min-width:180px">${esc(x.name)}<div class="faint" style="font-size:11px">${esc(x.isin || "")}${x.pru ? " · prix de revient " + eur(x.pru) : ""}</div></td><td class="r num">${num4(x.qty)}${p && Math.abs(d) > 1e-6 ? `<div class="faint" style="font-size:11px">${q0 ? (d > 0 ? "+" : "") + num4(d) : "nouveau"}</div>` : ""}</td><td class="r num">${eur(x.price)}</td><td class="r num">${eur(x.value)}</td></tr>`; }).join("")}
+      ${s.fe ? `<tr><td>Fonds euros</td><td></td><td></td><td class="r num">${eur(s.fe)}</td></tr>` : ""}</tbody></table>
+      ${s.cash != null ? `<label class="row" style="gap:8px;margin-top:8px;font-size:13px"><input type="checkbox" class="inv-cash" data-i="${i}" checked> Espèces ${eur(s.cash)} : liquidités de ce portefeuille</label>` : ""}</div>`; }).join("");
+  modal({title:`Relevé ${r.sections[0].broker} du ${r.date ? new Date(r.date + "T12:00").toLocaleDateString("fr-FR") : "?"}`, body:`<p class="muted" style="margin-top:0">L'appli met les parts et les cours à la date du relevé. Un écart de parts est enregistré comme achat ou vente. Une copie de sauvegarde est faite avant.</p>${body}`,
+    buttons:[{label:"Annuler"}, {label:"Mettre à jour", cls:"primary", keep:true, run:() => { const map = [...document.querySelectorAll(".inv-map")].map(x => x.value), cashOn = [...document.querySelectorAll(".inv-cash")].reduce((a, x) => (a[x.dataset.i] = x.checked, a), {}); closeModal(); invApply(r, map, cashOn); }}]});
 }
-function trApply(r, map, cashOn){
+function invApply(r, map, cashOn){
   makeBackup("avant-releve");
-  const O = OWNERS(), owner = r.owner || "joachim", date = r.date || todayISO(), dFR = new Date(date + "T12:00").toLocaleDateString("fr-FR");
-  const done = [];
+  const O = OWNERS(), date = r.date || todayISO(), dFR = new Date(date + "T12:00").toLocaleDateString("fr-FR"), done = [];
   r.sections.forEach((s, i) => {
+    const owner = s.owner || r.owner || "joachim", src = `Relevé ${s.broker} du ${dFR}`;
     let p = port(map[i]);
-    if (!p){ p = {id:uid(), name:`${PTYPES[s.key]} Trade Republic ${O[owner] || ""}`.trim(), type:s.key, broker:"Trade Republic", owner, color:PALETTE[ports().length % PALETTE.length], valuation:"positions", manualValue:null, manualDate:null, cash:0, fondsEuros:null, openedAt:"", expectedReturn:DEF_RET[s.key] || 6, plans:[], note:""}; S.data.portfolios.push(p); }
+    if (!p){ p = {id:uid(), name:`${PTYPES[s.key]} ${s.broker} ${O[owner] || ""}`.trim(), type:s.key, broker:s.broker, owner, color:PALETTE[ports().length % PALETTE.length], valuation:"positions", manualValue:null, manualDate:null, cash:0, fondsEuros:null, openedAt:"", expectedReturn:DEF_RET[s.key] || 6, plans:[], note:""}; S.data.portfolios.push(p); }
     const c = portfolioCalc(p), first = p.valuation === "manual" || !c.positions.length, seen = new Set();
-    if (!/trade/i.test(p.broker || "")) p.broker = "Trade Republic";
+    if (!new RegExp(s.broker.split(" ")[0], "i").test(p.broker || "")) p.broker = s.broker;
     for (const x of s.lines){
       let sc = Object.values(S.data.securities).find(z => x.isin && z.isin === x.isin);
       if (!sc){ sc = {id:uid(), name:x.name, isin:x.isin || "", symbol:"", currency:"EUR", price:x.price, priceDate:x.date || date}; S.data.securities[sc.id] = sc; }
       if (sc.toIdentify){ sc.name = x.name; delete sc.toIdentify; }
       if (!sc.symbol || sc.currency === "EUR"){ sc.price = x.price; sc.currency = "EUR"; sc.priceDate = x.date || date; sc.priceSource = "relevé"; }
       seen.add(sc.id);
-      const q0 = c.positions.find(z => z.secId === sc.id)?.qty || 0, d = round2((x.qty - q0) * 1e6) / 1e6;
-      if (Math.abs(d) > 1e-6) S.data.invOps.push({id:uid(), pid:p.id, date, type:first ? "reprise" : d > 0 ? "achat" : "vente", secId:sc.id, qty:Math.abs(d), price:x.price, fees:0, note:`Relevé Trade Republic du ${dFR}${first ? " · prix de revient inconnu : cours du relevé" : ""}`, source:"releve"});
+      const z = c.positions.find(z => z.secId === sc.id), q0 = z?.qty || 0, d = round2((x.qty - q0) * 1e6) / 1e6;
+      if (Math.abs(d) <= 1e-6) continue;
+      let price = x.price, note = src;
+      if (first){ price = x.pru || x.price; if (!x.pru) note += " · prix de revient inconnu : cours du relevé"; }
+      else if (d > 0 && x.pru){ const pa = (x.qty * x.pru - (z?.cost || 0)) / d; if (pa > 0 && pa < x.price * 3) price = pa; }
+      S.data.invOps.push({id:uid(), pid:p.id, date, type:first ? "reprise" : d > 0 ? "achat" : "vente", secId:sc.id, qty:Math.abs(d), price:round2(price * 1e4) / 1e4, fees:0, note, source:"releve"});
     }
-    for (const z of c.positions) if (!seen.has(z.secId)) S.data.invOps.push({id:uid(), pid:p.id, date, type:"vente", secId:z.secId, qty:z.qty, price:secPrice(z.sec), fees:0, note:`Absent du relevé Trade Republic du ${dFR}`, source:"releve"});
+    for (const z of c.positions) if (!seen.has(z.secId)) S.data.invOps.push({id:uid(), pid:p.id, date, type:"vente", secId:z.secId, qty:z.qty, price:secPrice(z.sec), fees:0, note:`Absent du ${src.toLowerCase()}`, source:"releve"});
     p.valuation = "positions";
-    if (cashOn[i] && r.cash != null) p.cash = round2(r.cash);
-    p.lastStatement = {date, total:s.total, source:"Trade Republic"};
+    if (s.fe != null && s.key === "AV") p.fondsEuros = {value:round2(s.fe), rate:p.fondsEuros?.rate ?? null, date};
+    if (cashOn[i] && s.cash != null) p.cash = round2(s.cash); else if (s.resetCash) p.cash = 0;
+    if (p.isinHints?.length) p.isinHints = [];
+    p.lastStatement = {date, total:s.total, source:s.broker};
     done.push(`${p.name} : ${eur(portfolioCalc(p).value)}`);
   });
   touch(); render(); toast("Mis à jour · " + done.join(" · "));
@@ -910,7 +961,7 @@ function runCheck(a){
     ${Math.abs(gap) >= .01 ? `<div class="row" style="margin-top:12px"><button class="btn sm" data-act="ck-adjust" data-acc="${a.id}">Créer une ligne d'ajustement de ${eurS(gap)}</button><span class="faint" style="font-size:12px">en dernier recours : comptée en virement interne, sans effet sur le budget</span></div>` : ""}`;
 }
 const ACT10 = {
-  "tr-pdf": () => trPdfPick(),
+  "tr-pdf": () => invStatementPick(),
   "ck-open": el => checkDialog(acc(el.dataset.id)),
   "ck-del": el => { const t = S.data.transactions.find(x => x.id === el.dataset.id); if (!t) return; makeBackup("avant-correction");
     S.data.transactions = S.data.transactions.filter(x => x.id !== t.id); touch(); render(); toast("Ligne supprimée"); runCheck(acc(el.dataset.acc)); },
@@ -1961,7 +2012,7 @@ function viewPlacements(){
   const q = S.data.settings.quotesAt, toId = Object.values(S.data.securities).filter(s => s.toIdentify || (!s.symbol && !s.isin)).length;
   const byType = Object.keys(PTYPES).map(t => [t, list.filter(([p]) => p.type === t)]).filter(([, l]) => l.length);
   return `<div class="head"><div><h1>Placements</h1><div class="sub">PEA, comptes-titres, assurances-vie, épargne salariale et retraite.${q ? ` Cours du ${new Date(q).toLocaleString("fr-FR", {day:"2-digit", month:"short", hour:"2-digit", minute:"2-digit"})}.` : ""}</div></div>
-    <div class="row">${S.data.invSeedDone ? "" : `<button class="btn" data-act="inv-seed">⇩ Reprendre les placements de l'Excel</button>`}<button class="btn" data-act="tr-pdf">⇪ Relevé Trade Republic (PDF)</button><button class="btn" data-act="quotes" ${quotesBusy ? "disabled" : ""}>↻ ${quotesBusy ? "Mise à jour…" : "Actualiser les cours"}</button><button class="btn primary" data-act="add-port">＋ Portefeuille</button></div></div>
+    <div class="row">${S.data.invSeedDone ? "" : `<button class="btn" data-act="inv-seed">⇩ Reprendre les placements de l'Excel</button>`}<button class="btn" data-act="tr-pdf">⇪ Importer un relevé (Trade Republic, Linxea)</button><button class="btn" data-act="quotes" ${quotesBusy ? "disabled" : ""}>↻ ${quotesBusy ? "Mise à jour…" : "Actualiser les cours"}</button><button class="btn primary" data-act="add-port">＋ Portefeuille</button></div></div>
   ${S.ui.qmsg ? `<div class="banner">${esc(S.ui.qmsg)}</div>` : ""}
   ${toId ? `<div class="banner"><span>🔎 ${toId} titre(s) à identifier : leur nom a été perdu dans l'Excel. Ouvrez le portefeuille et cliquez sur le titre pour indiquer son nom et son symbole boursier (ou ISIN), afin d'avoir le cours automatique.</span></div>` : ""}
   <div class="grid g4">

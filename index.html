@@ -223,7 +223,7 @@ table.t{width:100%;border-collapse:collapse}
      - Données     : un seul objet JSON (voir newData()), chiffré dans le fichier
      - Interface   : vues rendues en HTML, routage par #hash
    ===================================================================== */
-const APP_VERSION = "7.12.0";
+const APP_VERSION = "7.13.0";
 const DATA_FILENAME = "budget-foyer-donnees.json";
 const PBKDF2_ITER = 600000;
 
@@ -997,6 +997,15 @@ function runCheck(a){
     ${Math.abs(gap) >= .01 ? `<div class="row" style="margin-top:12px"><button class="btn sm" data-act="ck-adjust" data-acc="${a.id}">Créer une ligne d'ajustement de ${eurS(gap)}</button><span class="faint" style="font-size:12px">en dernier recours : comptée en virement interne, sans effet sur le budget</span></div>` : ""}`;
 }
 const ACT10 = {
+  "relay-test": async () => { const v = $("#relay")?.value.trim() || ""; S.data.settings.quoteRelay = v; touch();
+    if (!v) return toast("Collez d'abord l'adresse de votre relais");
+    S.ui.relayInfo = "Test en cours…"; render();
+    try { const ac = new AbortController(), tm = setTimeout(() => ac.abort(), 10000);
+      const r = await fetch(relayURL() + encodeURIComponent("https://query1.finance.yahoo.com/v8/finance/chart/AIR.PA?range=5d&interval=1d"), {signal:ac.signal, cache:"no-store"}); clearTimeout(tm);
+      const j = await r.json(), p = j?.chart?.result?.[0]?.meta?.regularMarketPrice;
+      S.ui.relayInfo = p != null ? `<span class="pos">✓ Le relais fonctionne : Airbus cote ${eur(p)}.</span> Vous pouvez actualiser les cours dans Placements.` : `<span class="neg">Le relais répond mais pas avec un cours (${r.status}). Vérifiez le code collé dans Cloudflare.</span>`;
+    } catch (e) { S.ui.relayInfo = `<span class="neg">Pas de réponse du relais (${esc(e.name === "AbortError" ? "délai dépassé" : e.message)}). Vérifiez l'adresse et que le Worker est bien déployé.</span>`; }
+    render(); },
   "quotes-stop": () => { if (QR){ QR.stop = true; QR.ctrls.forEach(c => c.abort()); QR.msg = "Arrêt en cours…"; quoteBarUpdate(); } },
   "perf-refresh": async () => { toast("Calcul des performances…"); S.data.securities && Object.values(S.data.securities).forEach(s => { if (s.perf && s.perf.src !== "Linxea") s.perf.date = ""; }); await refreshQuotes(true); },
   "tr-pdf": () => invStatementPick(),
@@ -1070,6 +1079,10 @@ function viewSettings(){
   const d = S.data, ar = d.archive || {};
   return `<div class="head"><div><h1>Paramètres</h1><div class="sub">Sécurité, affichage et données · version ${APP_VERSION}</div></div></div>
   <div style="margin-bottom:16px">${backupCard()}</div>
+  <div class="card" style="margin-bottom:16px" id="relaycard"><h2>Cours de bourse : relais personnel</h2>
+    <div class="muted" style="font-size:13px">Le navigateur ne peut pas lire Yahoo Finance directement. Un petit relais gratuit à votre nom (Cloudflare Workers) fait le lien ; il ne transmet que les symboles boursiers. Le code et la marche à suivre sont dans <b>relais-cours-worker.js</b> et le mode d'emploi.</div>
+    <div class="row" style="margin-top:10px"><input type="text" id="relay" placeholder="https://relais-cours.votre-nom.workers.dev" value="${esc(S.data.settings.quoteRelay || "")}" style="max-width:460px"><button class="btn" data-act="relay-test">Tester</button></div>
+    ${S.ui.relayInfo ? `<div style="margin-top:8px;font-size:13px">${S.ui.relayInfo}</div>` : ""}</div>
   <div class="card show-m" style="margin-bottom:16px"><h2>Autres pages</h2><div class="row"><a class="btn sm" href="#forecast">Prévisions</a><a class="btn sm" href="#budgets">Budgets</a><a class="btn sm" href="#patrimoine">Patrimoine</a><a class="btn sm" href="#analyse">Analyse</a><a class="btn sm" href="#import">Importer</a><a class="btn sm" href="#categories">Catégories</a><a class="btn sm" href="#salaries">Salaires & prorata</a></div></div>
   <div class="grid g2">
     <div class="card"><h2>Sécurité</h2><div class="form">
@@ -1965,9 +1978,11 @@ function generateInvPlans(){
 
 /* ----- cours (Yahoo Finance, léger différé) ----- */
 let netRoute = localStorage.getItem("bf-netroute") != null ? +localStorage.getItem("bf-netroute") : null;                    // index du chemin (direct ou relais) qui a fonctionné en dernier
+const relayURL = () => { const r = (S.data.settings.quoteRelay || "").trim(); return r ? r.replace(/\/?(\?url=)?$/, "/?url=") : ""; };
+const quoteTries = url => [url, ...(relayURL() ? [relayURL() + encodeURIComponent(url)] : []), ...(S.data.settings.quoteProxies || []).map(px => px + encodeURIComponent(url))];
 let QR = null;                           // actualisation en cours : {route, stop, ctrls}
 async function fetchJSON(url, timeout = 8000){
-  const tries = [url, ...(S.data.settings.quoteProxies || []).map(px => px + encodeURIComponent(url))];
+  const tries = quoteTries(url);
   if (QR?.stop) throw new Error("arrêté");
   const order = QR?.route != null ? [QR.route] : netRoute != null && netRoute < tries.length ? [netRoute, ...tries.keys()].filter((v, i, a) => a.indexOf(v) === i) : [...tries.keys()];
   let last;
@@ -1981,7 +1996,7 @@ async function fetchJSON(url, timeout = 8000){
   throw last || new Error("réseau");
 }
 async function probeRoute(symbol){
-  const u = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=5d&interval=1d`, tries = [null, ...(S.data.settings.quoteProxies || [])].map((px, i) => ({i, url:px ? px + encodeURIComponent(u) : u}));
+  const u = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=5d&interval=1d`, tries = quoteTries(u).map((url, i) => ({i, url}));
   return await Promise.any(tries.map(async t => { const ac = new AbortController(), tm = setTimeout(() => ac.abort(), 7000); QR?.ctrls.add(ac);
     try { const r = await fetch(t.url, {cache:"no-store", signal:ac.signal}); if (!r.ok) throw 0; const j = await r.json(); if (j?.chart?.result?.[0]?.meta?.regularMarketPrice == null) throw 0; return t.i; } finally { clearTimeout(tm); QR?.ctrls.delete(ac); } })).catch(() => null);
 }
@@ -2015,10 +2030,10 @@ async function refreshQuotes(manual = false){
   let ok = 0, ko = [], noNet = false;
   if (S.route === "placements" || S.route === "portfolio") render();
   try {
-    const probe = held.find(s => s.symbol)?.symbol || "AIR.PA";
+    const probe = "AIR.PA";
     QR.route = await probeRoute(probe);
     if (QR.route == null){ noNet = true; return; }
-    netRoute = QR.route; localStorage.setItem("bf-netroute", QR.route);
+    netRoute = QR.route; localStorage.setItem("bf-netroute", QR.route); S.ui.relayInfo = null;
     const toFind = held.filter(s => !s.symbol && s.isin && !/^SUR0/i.test(s.isin) && !(s.symbolMiss && (Date.now() - new Date(s.symbolMiss)) / 864e5 < 7));
     const withSym0 = held.filter(s => s.symbol);
     QR.total = toFind.length + withSym0.length + toFind.length;
@@ -2034,7 +2049,7 @@ async function refreshQuotes(manual = false){
   } finally {
     clearTimeout(cap); const stopped = QR?.stop; QR = null; quotesBusy = false;
     S.data.settings.quotesAt = new Date().toISOString();
-    S.ui.qmsg = noNet ? "Cours indisponibles : aucun accès à Yahoo Finance depuis ce navigateur (relais bloqués). Les derniers cours connus et ceux de vos relevés sont utilisés." : stopped && !ok ? "Actualisation arrêtée." : "";
+    S.ui.qmsg = noNet ? (relayURL() ? "Cours indisponibles : votre relais personnel ne répond pas. Vérifiez son adresse dans Paramètres > Cours de bourse." : "Cours indisponibles : les relais publics sont bloqués. Créez votre relais personnel gratuit (Paramètres > Cours de bourse), cela prend 5 minutes.") : stopped && !ok ? "Actualisation arrêtée." : "";
     if (ok) touch();
     if (manual || noNet) toast(noNet ? "Pas d'accès aux cours pour l'instant" : `${ok} cours mis à jour en ${Math.round((Date.now() - t0) / 1000)} s${ko.length ? ` · ${ko.length} en échec` : ""}${stopped ? " (arrêté)" : ""}`);
     if (S.route === "placements" || S.route === "portfolio") render();
@@ -3626,6 +3641,7 @@ document.addEventListener("change", e => {
   if (t.dataset.proj){ S.ui["projY" + t.dataset.proj] = +t.value; render(); }
   if (t.id === "showtax"){ S.data.settings.showTax = t.checked; touch(); render(); }
   if (t.classList.contains("taxrate")){ const v = parseAmount(t.value); if (v != null){ S.data.settings.taxRates[t.dataset.k] = v; touch(); } }
+  if (t.id === "relay"){ S.data.settings.quoteRelay = t.value.trim(); touch(); }
   if (t.id === "proxies"){ S.data.settings.quoteProxies = t.value.split(/\s+/).filter(Boolean); touch(); }
   if (t.id === "horizon"){ S.data.settings.recurrenceHorizon = +t.value; generateRecurrences(); touch(); }
   if (t.id === "imp-acc"){ IMP.accountId = t.value; if (IMP.step === 2){ buildImportItems(); } render(); }
